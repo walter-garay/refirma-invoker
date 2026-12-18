@@ -28,8 +28,11 @@ public partial class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
+        bool isTestHost = !string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
+            Path.GetFileName(Environment.ProcessPath).Contains("testhost", StringComparison.OrdinalIgnoreCase);
+
         // Ensure appsettings.json next to the executable is always resolved (e.g., Windows Startup, URI launch, auto-update)
-        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
+        if (!isTestHost && !string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
             !Path.GetFileName(Environment.ProcessPath).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
         {
             string? exeDir = Path.GetDirectoryName(Environment.ProcessPath);
@@ -37,7 +40,7 @@ public partial class Program
                 Directory.SetCurrentDirectory(exeDir);
         }
 
-        bool headless = args.Contains("--headless", StringComparer.OrdinalIgnoreCase);
+        bool headless = isTestHost || args.Contains("--headless", StringComparer.OrdinalIgnoreCase);
         bool mockProvider = args.Contains("--mock", StringComparer.OrdinalIgnoreCase);
         bool launchedViaUri = args.Any(a => a.StartsWith($"{UriProtocolRegistrar.Scheme}://", StringComparison.OrdinalIgnoreCase));
 

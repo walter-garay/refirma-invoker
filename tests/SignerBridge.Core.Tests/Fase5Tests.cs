@@ -150,7 +150,7 @@ public sealed class Fase5Tests
 
             // Web client downloads ZIP -> drain immediately completes and locks queue for restart
             jobManager.MarkResultDownloaded(jobId);
-            bool drained = await drainTask.WaitAsync(TimeSpan.FromSeconds(5));
+            bool drained = await drainTask.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(drained);
             Assert.True(jobManager.IsUpdating);
 

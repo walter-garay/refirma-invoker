@@ -51,7 +51,7 @@ jobs:
       - name: Run unit and integration tests
         shell: pwsh
         run: |
-          dotnet test SignerBridge.sln -c Release --verbosity normal
+          dotnet test SignerBridge.sln -c Release --logger "console;verbosity=detailed"
 
       - name: Publish single-file win-x64 executable
         shell: pwsh

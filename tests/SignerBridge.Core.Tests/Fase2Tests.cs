@@ -115,7 +115,7 @@ public sealed class Fase2Tests
         });
 
         var provider = new ReFirmaPdfProvider(opts);
-        string temp = Path.GetTempPath().TrimEnd('\\');
+        string temp = Environment.ExpandEnvironmentVariables("%TEMP%").TrimEnd('\\');
         Assert.StartsWith(temp, provider.ResolvedExecutablePath, StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith(temp, provider.ResolvedJreBinPath, StringComparison.OrdinalIgnoreCase);
         Assert.StartsWith(temp, provider.ResolvedLogFilePath, StringComparison.OrdinalIgnoreCase);
