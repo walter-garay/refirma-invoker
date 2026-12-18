@@ -133,3 +133,22 @@ public sealed record AutoUpdateStatus(
     string Message,
     string? AvailableVersion = null,
     DateTimeOffset? LastCheckedAt = null);
+
+public sealed record DetectedCertificateInfo(
+    string SerialNumber,
+    string Thumbprint,
+    string CommonName,
+    string SubjectName,
+    string IssuerName,
+    DateTimeOffset? NotBefore,
+    DateTimeOffset? NotAfter,
+    bool IsExpired,
+    int? DaysUntilExpiration,
+    bool HasPrivateKey,
+    bool IsSigningCertificate,
+    bool IsAuthOnly,
+    string DisplayLabel);
+
+public sealed record CertificateDiscoveryResponse(
+    string Source,
+    IReadOnlyList<DetectedCertificateInfo> Certificates);

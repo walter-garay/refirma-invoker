@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using Serilog;
 using SignerBridge.Core.Abstractions;
+using SignerBridge.Core.Certificates;
 using SignerBridge.Core.Configuration;
 using SignerBridge.Core.Jobs;
 using SignerBridge.Core.Security;
@@ -146,6 +147,10 @@ public partial class Program
 
         builder.Services.AddSingleton<DesktopSessionMonitor>();
         builder.Services.AddSingleton<IArchiveService, ArchiveService>();
+        builder.Services.AddSingleton<ICertificateDiscoveryService>(sp =>
+            new WindowsCertificateDiscoveryService(
+                sp.GetService<ILogger<WindowsCertificateDiscoveryService>>(),
+                mockMode: mockProvider));
         builder.Services.AddSingleton<ISignerProvider>(sp =>
             new ReFirmaPdfProvider(
                 sp.GetRequiredService<IOptions<SignerBridgeOptions>>(),

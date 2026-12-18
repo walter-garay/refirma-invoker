@@ -480,18 +480,26 @@ internal sealed partial class JabSession
         if (queryHex.Length < 4 || !IsHexString(queryHex))
             return 0;
 
+        string queryTrimmed = TrimLeadingZerosHex(queryHex);
+
         string? certSerial = ExtractSerialHex(certDisplayText);
         if (!string.IsNullOrEmpty(certSerial))
         {
-            if (certSerial.Equals(queryHex, StringComparison.OrdinalIgnoreCase))
+            string certTrimmed = TrimLeadingZerosHex(certSerial);
+
+            if (certSerial.Equals(queryHex, StringComparison.OrdinalIgnoreCase) ||
+                (queryTrimmed.Length >= 4 && certTrimmed.Equals(queryTrimmed, StringComparison.OrdinalIgnoreCase)))
                 return 150;
-            if (certSerial.Contains(queryHex, StringComparison.OrdinalIgnoreCase))
+
+            if (certSerial.Contains(queryHex, StringComparison.OrdinalIgnoreCase) ||
+                (queryTrimmed.Length >= 4 && certTrimmed.Contains(queryTrimmed, StringComparison.OrdinalIgnoreCase)))
                 return 130;
         }
 
         // Fallback if certificate text didn't use "(SN:...)" wrapper
         string fullSerial = NormalizeSerial(certDisplayText);
-        if (queryHex.Length >= 8 && fullSerial.Contains(queryHex, StringComparison.OrdinalIgnoreCase))
+        if ((queryHex.Length >= 8 && fullSerial.Contains(queryHex, StringComparison.OrdinalIgnoreCase)) ||
+            (queryTrimmed.Length >= 8 && fullSerial.Contains(queryTrimmed, StringComparison.OrdinalIgnoreCase)))
             return 90;
 
         return 0;
@@ -536,16 +544,22 @@ internal sealed partial class JabSession
         return exactTokenHits == tokensToMatch.Count ? 110 : 95;
     }
 
-    private static string StripSerialSuffix(string text)
+    internal static string StripSerialSuffix(string text)
     {
         int snIdx = text.IndexOf("(SN:", StringComparison.OrdinalIgnoreCase);
         return snIdx >= 0 ? text[..snIdx] : text;
     }
 
-    private static string? ExtractSerialHex(string text)
+    internal static string? ExtractSerialHex(string text)
     {
         var match = SerialSuffixRegex().Match(text);
         return match.Success ? NormalizeSerial(match.Groups[1].Value) : null;
+    }
+
+    private static string TrimLeadingZerosHex(string hex)
+    {
+        string trimmed = hex.TrimStart('0');
+        return trimmed.Length == 0 ? "0" : trimmed;
     }
 
     private static string NormalizeSerial(string s)

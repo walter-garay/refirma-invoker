@@ -45,6 +45,39 @@ Verifica que el agente está activo, si está ocupado firmando otro lote y qué 
   }
   ```
 
+### `GET /v1/certificates`
+Lista los certificados digitales detectados en el equipo local para que el usuario seleccione el certificado exacto desde la web.
+- **Headers:** `X-Signer-Token: <token>`
+- **Query params:**
+  - `source` (opcional, por defecto `"windows"`):
+    - `"windows"`: consulta el almacén `CurrentUser\My` de Windows de forma instantánea (<100 ms) sin abrir ventanas.
+    - `"refirma"`: abre brevemente ReFirma PDF 1.6 para leer los certificados visibles en su lista (respaldo para tokens PKCS#11 no expuestos en Windows-MY) y cierra la aplicación al terminar.
+  - `provider` (opcional, por defecto `"refirma-pdf"`): usado cuando `source=refirma`.
+- **Respuesta `200 OK`:**
+  ```json
+  {
+    "source": "windows",
+    "certificates": [
+      {
+        "serialNumber": "00A1B2C3D4E5F60718293A4B5C6D7E8F90",
+        "thumbprint": "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4",
+        "commonName": "GARAY CABALLERO Walter David FIR 47654321",
+        "subjectName": "CN=GARAY CABALLERO Walter David FIR 47654321, C=PE",
+        "issuerName": "RENIEC ECEP",
+        "notBefore": "2026-06-18T00:00:00Z",
+        "notAfter": "2027-12-18T00:00:00Z",
+        "isExpired": false,
+        "daysUntilExpiration": 365,
+        "hasPrivateKey": true,
+        "isSigningCertificate": true,
+        "isAuthOnly": false,
+        "displayLabel": "GARAY CABALLERO Walter David FIR 47654321"
+      }
+    ]
+  }
+  ```
+- **Códigos de error:** `400 Bad Request` (`INVALID_SOURCE`), `401 Unauthorized`, `409 Conflict` (`SIGNER_BUSY` cuando `source=refirma` y hay un trabajo activo), `503 Service Unavailable` (`UPDATING` o `APP_NOT_INSTALLED`).
+
 ### `POST /v1/sign/jobs`
 Envía un lote de PDFs (recomendado **1 archivo `.zip`** para 50–150 PDFs, o múltiples campos `files`) junto con el JSON de configuración en `multipart/form-data`.
 - **Headers:** `X-Signer-Token: <token>`
@@ -139,6 +172,7 @@ Cancela un trabajo y elimina su carpeta temporal.
 
 - **Estados (`SignJobStatus`):** `QUEUED` -> `LAUNCHING_APP` -> `CONFIGURING_BATCH` -> `AWAITING_DECLARATION` -> `WAITING_USER_PIN` -> `SIGNING_IN_PROGRESS` -> `SUCCEEDED` | `FAILED` | `CANCELLED` | `TIMED_OUT`.
 - **Códigos de Error (`SignErrorCode`):** `NONE`, `APP_NOT_INSTALLED`, `CERT_NOT_FOUND`, `NO_PDF_FILES`, `USER_CANCELLED_PIN`, `INVALID_PIN_OR_LOCKED`, `TSL_VALIDATION_ERROR`, `UI_AUTOMATION_ERROR`, `TIMEOUT`, `INVALID_REQUEST`, `INTERNAL_ERROR`.
+- **Cierre automático:** ReFirma PDF se cierra automáticamente al finalizar cualquier trabajo (tanto en éxito como en error, cancelación o timeout), sin afectar otros procesos Java.
 
 ---
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SignerBridge.Core.Abstractions;
+using SignerBridge.Core.Certificates;
 using SignerBridge.Core.Configuration;
 using SignerBridge.Core.Models;
 using SignerBridge.Providers.ReFirmaPdf.Jab;
@@ -12,7 +13,7 @@ namespace SignerBridge.Providers.ReFirmaPdf;
 /// <summary>
 /// ReFirma PDF 1.6 automation provider using Java Access Bridge 64-bit on a dedicated STA message pump.
 /// </summary>
-public sealed class ReFirmaPdfProvider : ISignerProvider, IDisposable
+public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateScanner, IDisposable
 {
     public const string Id = "refirma-pdf";
 
@@ -91,34 +92,150 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IDisposable
         var jab = new JabSession(_staDispatcher.Value);
         var logWatcher = new RefirmaLogWatcher(_logFilePath);
 
+        return await RunWithGuaranteedCloseAsync(
+            operation: async () =>
+            {
+                // Phase 3: Launch / Attach + Batch Configuration + Legal Declaration -> Reach PIN Dialog or Signing
+                var (prePinResult, pinDialogDetected) = await ExecutePrePinFlowAsync(jab, logWatcher, context, ct).ConfigureAwait(false);
+                if (!prePinResult.Success)
+                    return prePinResult;
+
+                // Phase 4: Wait for manual PIN entry (if applicable) and monitor hybrid UI + refirma-pdf.log
+                if (pinDialogDetected)
+                {
+                    context.ReportProgress(SignJobStatus.WAITING_USER_PIN, "Esperando que el usuario ingrese el PIN de Firma en ReFirma PDF...");
+                }
+
+                return await PinAndResultMonitor.WaitForPinAndCompletionAsync(
+                    jab, logWatcher, context, ct, pinDialogDetected).ConfigureAwait(false);
+            },
+            closeAction: reason => ForceCloseReFirmaAsync(jab, reason, CancellationToken.None))
+            .ConfigureAwait(false);
+    }
+
+    internal static async Task<SignExecutionResult> RunWithGuaranteedCloseAsync(
+        Func<Task<SignExecutionResult>> operation,
+        Func<string, Task> closeAction)
+    {
+        string closeReason = "finalización del trabajo";
         try
         {
-            // Phase 3: Launch / Attach + Batch Configuration + Legal Declaration -> Reach PIN Dialog or Signing
-            var (prePinResult, pinDialogDetected) = await ExecutePrePinFlowAsync(jab, logWatcher, context, ct).ConfigureAwait(false);
-            if (!prePinResult.Success)
-            {
-                await ForceCloseReFirmaAsync(jab).ConfigureAwait(false);
-                return prePinResult;
-            }
-
-            // Phase 4: Wait for manual PIN entry (if applicable) and monitor hybrid UI + refirma-pdf.log
-            if (pinDialogDetected)
-            {
-                context.ReportProgress(SignJobStatus.WAITING_USER_PIN, "Esperando que el usuario ingrese el PIN de Firma en ReFirma PDF...");
-            }
-
-            var finalResult = await PinAndResultMonitor.WaitForPinAndCompletionAsync(
-                jab, logWatcher, context, ct, pinDialogDetected).ConfigureAwait(false);
-            if (!finalResult.Success)
-                await ForceCloseReFirmaAsync(jab).ConfigureAwait(false);
-
-            return finalResult;
+            var result = await operation().ConfigureAwait(false);
+            closeReason = result.Success
+                ? "finalización exitosa de firma"
+                : result.Cancelled
+                    ? "cancelación del usuario"
+                    : result.TimedOut
+                        ? "timeout de firma"
+                        : "fallo durante firma";
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            closeReason = "cancelación del trabajo";
+            throw;
         }
         catch
         {
-            await ForceCloseReFirmaAsync(jab).ConfigureAwait(false);
+            closeReason = "excepción inesperada";
             throw;
         }
+        finally
+        {
+            await closeAction(closeReason).ConfigureAwait(false);
+        }
+    }
+
+    public async Task<IReadOnlyList<DetectedCertificateInfo>> ListCertificatesFromAppAsync(CancellationToken ct = default)
+    {
+        if (_mockExecution)
+            return WindowsCertificateDiscoveryService.GetMockCertificates();
+
+        if (!File.Exists(_appRefPath))
+            throw new InvalidOperationException($"No se encontró ReFirma PDF en {_appRefPath}");
+
+        JabAccessibilityHelper.EnsureJabEnabled(_jreBinPath);
+        var jab = new JabSession(_staDispatcher.Value);
+
+        try
+        {
+            var mainWin = await EnsureMainWindowReadyAsync(jab, TimeSpan.FromSeconds(45), ct).ConfigureAwait(false);
+            if (mainWin is null)
+                throw new InvalidOperationException("No se pudo abrir la ventana principal de ReFirma PDF 1.6.");
+
+            var batchWin = await OpenBatchDialogAsync(jab, mainWin.Value, ct).ConfigureAwait(false);
+            if (batchWin is null)
+                throw new InvalidOperationException("No se abrió el diálogo 'Parámetros de firma digital en lote' en ReFirma PDF.");
+
+            var rawLabels = new List<string>();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var listNode = await jab.FindNodeAsync(batchWin.Value, n => n.Info.role_en_US == "list" && n.Info.width > 0, ct).ConfigureAwait(false);
+                if (listNode is not null)
+                {
+                    var labels = await jab.FindChildNodesAsync(listNode.Value, n =>
+                        n.Info.role_en_US == "label" && !string.IsNullOrWhiteSpace(n.Info.name), ct).ConfigureAwait(false);
+
+                    if (labels.Count == 0)
+                    {
+                        labels = await jab.FindAllNodesAsync(batchWin.Value, n =>
+                            n.Info.role_en_US == "label" &&
+                            n.Info.width > 0 &&
+                            n.Info.y >= listNode.Value.Info.y &&
+                            n.Info.y <= listNode.Value.Info.y + listNode.Value.Info.height &&
+                            !string.IsNullOrWhiteSpace(n.Info.name), ct).ConfigureAwait(false);
+                    }
+
+                    rawLabels = labels
+                        .Select(l => l.Info.name.Trim())
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList();
+                }
+
+                if (rawLabels.Count > 0 || attempt == 1)
+                    break;
+
+                await jab.BringToForegroundAsync(batchWin.Value.Hwnd, ct).ConfigureAwait(false);
+                await TryClickButtonAsync(jab, batchWin.Value, "Actualizar", ct).ConfigureAwait(false);
+                await Task.Delay(1500, ct).ConfigureAwait(false);
+            }
+
+            return rawLabels.Select(ParseReFirmaCertificateLabel).ToArray();
+        }
+        finally
+        {
+            await ForceCloseReFirmaAsync(jab, "fin de detección de certificados", CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    internal static DetectedCertificateInfo ParseReFirmaCertificateLabel(string rawLabel)
+    {
+        string trimmed = (rawLabel ?? string.Empty).Trim();
+        string serial = (JabSession.ExtractSerialHex(trimmed) ?? string.Empty).ToUpperInvariant();
+        string subjectPart = JabSession.StripSerialSuffix(trimmed).Trim();
+        string normalized = JabSession.NormalizeForMatch(subjectPart);
+        var tokens = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        bool isAuthOnly = tokens.Contains("AUT", StringComparer.OrdinalIgnoreCase) &&
+                          !tokens.Contains("FIR", StringComparer.OrdinalIgnoreCase);
+
+        string commonName = !string.IsNullOrWhiteSpace(subjectPart) ? subjectPart : trimmed;
+
+        return new DetectedCertificateInfo(
+            SerialNumber: serial,
+            Thumbprint: string.Empty,
+            CommonName: commonName,
+            SubjectName: subjectPart,
+            IssuerName: "ReFirma PDF",
+            NotBefore: null,
+            NotAfter: null,
+            IsExpired: false,
+            DaysUntilExpiration: null,
+            HasPrivateKey: true,
+            IsSigningCertificate: !isAuthOnly,
+            IsAuthOnly: isAuthOnly,
+            DisplayLabel: trimmed);
     }
 
     private async Task<(SignExecutionResult Result, bool PinDialogDetected)> ExecutePrePinFlowAsync(
@@ -1089,6 +1206,21 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IDisposable
             catch (Exception ex)
             {
                 _logger?.LogWarning(ex, "No se pudo cerrar el proceso ReFirma PDF (PID {Pid}).", pid);
+            }
+        }
+
+        if (closedCount > 0)
+        {
+            try
+            {
+                await jab.WaitForWindowToDisappearAsync(
+                    t => t.Contains("ReFirma PDF", StringComparison.OrdinalIgnoreCase),
+                    TimeSpan.FromSeconds(3),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore cleanup wait errors
             }
         }
 

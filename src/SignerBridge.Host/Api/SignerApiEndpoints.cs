@@ -2,6 +2,8 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using SignerBridge.Core.Abstractions;
+using SignerBridge.Core.Certificates;
 using SignerBridge.Core.Configuration;
 using SignerBridge.Core.Jobs;
 using SignerBridge.Core.Models;
@@ -33,6 +35,71 @@ public static class SignerApiEndpoints
 
             string version = AppVersionInfo.GetVersion(typeof(SignerApiEndpoints).Assembly);
             return Results.Ok(new HealthResponse("SignerBridge", version, jobs.IsBusy, jobs.ActiveJobId, providerInfos));
+        });
+
+        v1.MapGet("/certificates", async (
+            HttpRequest req,
+            ICertificateDiscoveryService certDiscovery,
+            JobManager jobs,
+            CancellationToken ct) =>
+        {
+            string source = (req.Query["source"].FirstOrDefault() ?? "windows").Trim().ToLowerInvariant();
+            if (source is not ("windows" or "refirma"))
+            {
+                return Results.BadRequest(new
+                {
+                    error = "INVALID_SOURCE",
+                    detail = $"Origen de certificados no soportado: '{source}'. Use 'windows' o 'refirma'."
+                });
+            }
+
+            if (source == "windows")
+            {
+                var certs = certDiscovery.DiscoverFromWindowsStore();
+                return Results.Ok(new CertificateDiscoveryResponse("windows", certs));
+            }
+
+            if (jobs.IsUpdating)
+            {
+                return Results.Json(
+                    new { error = "UPDATING", detail = "El agente se está actualizando a una nueva versión. Reintente en unos segundos." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            string providerId = (req.Query["provider"].FirstOrDefault() ?? "refirma-pdf").Trim();
+            if (!jobs.TryGetProvider(providerId, out var provider) || provider is not IProviderCertificateScanner scanner)
+            {
+                return Results.Json(
+                    new { error = "PROVIDER_UNSUPPORTED", detail = $"El proveedor '{providerId}' no soporta detección directa." },
+                    statusCode: StatusCodes.Status501NotImplemented);
+            }
+
+            try
+            {
+                var (acquired, scanned) = await jobs.TryRunExclusiveOperationAsync(async token =>
+                {
+                    var fromApp = await scanner.ListCertificatesFromAppAsync(token).ConfigureAwait(false);
+                    var windowsCerts = certDiscovery.DiscoverFromWindowsStore();
+                    return WindowsCertificateDiscoveryService.EnrichAndSort(fromApp, windowsCerts);
+                }, ct).ConfigureAwait(false);
+
+                if (!acquired)
+                {
+                    return Results.Conflict(new
+                    {
+                        error = "SIGNER_BUSY",
+                        detail = "El agente está ejecutando un trabajo de firma. Espere a que finalice."
+                    });
+                }
+
+                return Results.Ok(new CertificateDiscoveryResponse("refirma", scanned ?? []));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Json(
+                    new { error = "APP_NOT_INSTALLED", detail = ex.Message },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
         });
 
         v1.MapGet("/update/status", (IAutoUpdateCoordinator updater) => Results.Ok(updater.Status));

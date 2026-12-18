@@ -29,3 +29,8 @@ public interface ISignerProvider
     Task<ProviderAvailability> CheckAvailabilityAsync(CancellationToken ct = default);
     Task<SignExecutionResult> ExecuteBatchSignAsync(SignJobContext context, CancellationToken ct);
 }
+
+public interface IProviderCertificateScanner
+{
+    Task<IReadOnlyList<DetectedCertificateInfo>> ListCertificatesFromAppAsync(CancellationToken ct = default);
+}

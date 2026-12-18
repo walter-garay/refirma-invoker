@@ -111,6 +111,30 @@ public sealed class JobManager : IDisposable
     public bool TryGetProvider(string providerId, out ISignerProvider provider)
         => _providerFactory.TryGetProvider(providerId, out provider);
 
+    public async Task<(bool Acquired, T? Result)> TryRunExclusiveOperationAsync<T>(
+        Func<CancellationToken, Task<T>> action,
+        CancellationToken ct)
+    {
+        if (_isUpdating)
+            return (false, default);
+
+        if (!await _signingLock.WaitAsync(0, ct).ConfigureAwait(false))
+            return (false, default);
+
+        try
+        {
+            if (_isUpdating)
+                return (false, default);
+
+            var result = await action(ct).ConfigureAwait(false);
+            return (true, result);
+        }
+        finally
+        {
+            _signingLock.Release();
+        }
+    }
+
     public string CreateJobWorkspace(out string inputDir, out string outputDir)
     {
         string jobId = Guid.NewGuid().ToString("N");
