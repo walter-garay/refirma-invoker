@@ -20,6 +20,10 @@ public sealed class JobManager : IDisposable
     private readonly ILogger<JobManager> _logger;
     private readonly Timer _cleanupTimer;
     private string? _activeJobId;
+    private volatile bool _isUpdating;
+    private int _updateLockHeld;
+
+    private static readonly TimeSpan ResultDownloadGraceWindow = TimeSpan.FromSeconds(30);
 
     public JobManager(
         ISignerProviderFactory providerFactory,
@@ -36,8 +40,71 @@ public sealed class JobManager : IDisposable
         _cleanupTimer = new Timer(_ => CleanupExpiredJobs(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
-    public bool IsBusy => _signingLock.CurrentCount == 0;
+    public bool IsBusy => _signingLock.CurrentCount == 0 && !_isUpdating;
+    public bool IsUpdating => _isUpdating;
     public string? ActiveJobId => Volatile.Read(ref _activeJobId);
+
+    /// <summary>
+    /// Returns true if a signing job is actively running, queued, or recently completed
+    /// and still awaiting its ZIP result download by the web client.
+    /// </summary>
+    public bool HasPendingWork => IsBusy || HasPendingJobsOrDownloads();
+
+    private bool HasPendingJobsOrDownloads()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var rec in _jobs.Values)
+        {
+            if (!IsTerminal(rec.Status))
+                return true;
+
+            if (rec.Status == SignJobStatus.SUCCEEDED &&
+                !rec.ResultDownloaded &&
+                (now - rec.UpdatedAt) < ResultDownloadGraceWindow)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public void MarkResultDownloaded(string jobId)
+    {
+        if (_jobs.TryGetValue(jobId, out var rec))
+            rec.ResultDownloaded = true;
+    }
+
+    /// <summary>
+    /// Atomically locks the signing queue for an in-place agent update only when no signing job
+    /// is running, queued, or waiting for result download. Returns false if work is still in progress.
+    /// </summary>
+    public bool TryBeginUpdateDrain()
+    {
+        if (HasPendingWork)
+            return false;
+
+        if (!_signingLock.Wait(0))
+            return false;
+
+        // Re-check queued or undownloaded jobs now that we hold _signingLock
+        if (HasPendingJobsOrDownloads())
+        {
+            _signingLock.Release();
+            return false;
+        }
+
+        _isUpdating = true;
+        Interlocked.Exchange(ref _updateLockHeld, 1);
+        return true;
+    }
+
+    public void CancelUpdateDrain()
+    {
+        _isUpdating = false;
+        if (Interlocked.Exchange(ref _updateLockHeld, 0) == 1)
+            _signingLock.Release();
+    }
 
     public IReadOnlyCollection<ISignerProvider> GetProviders() => _providerFactory.GetAll();
 
@@ -168,7 +235,8 @@ public sealed class JobManager : IDisposable
                     rec.JobId, provider.ProviderId, rec.OutputDir, rec.ResultZipPath, rec.Cts.Token).ConfigureAwait(false);
 
                 int outCount = Directory.Exists(rec.OutputDir)
-                    ? Directory.GetFiles(rec.OutputDir, "*.pdf", SearchOption.TopDirectoryOnly).Length
+                    ? Directory.GetFiles(rec.OutputDir, "*.pdf", SearchOption.TopDirectoryOnly)
+                        .Count(f => !Path.GetFileName(f).StartsWith("reporteFirma-", StringComparison.OrdinalIgnoreCase))
                     : 0;
 
                 rec.OutputFilesCount = outCount;
@@ -273,6 +341,7 @@ public sealed class JobManager : IDisposable
         public int? OutputFilesCount { get; set; }
         public SignErrorCode ErrorCode { get; set; } = SignErrorCode.NONE;
         public string? ErrorDetail { get; set; }
+        public bool ResultDownloaded { get; set; }
         public DateTimeOffset CreatedAt { get; init; }
         public DateTimeOffset UpdatedAt { get; set; }
         public CancellationTokenSource Cts { get; } = new();

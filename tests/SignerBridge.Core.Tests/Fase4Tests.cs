@@ -48,12 +48,29 @@ public sealed class Fase4Tests
     }
 
     [Fact]
+    public void RefirmaLogWatcher_Ignores_Recoverable_JwtUtils_Refresh_Errors()
+    {
+        string[] lines =
+        [
+            "18-12-2026 09:03:35 ERROR main pe.gob.reniec.pkiep.refirma.core.common.utility.JWTUtils:252 - Invalid JWT! -> expired",
+            "18-12-2026 09:03:35 ERROR main pe.gob.reniec.pkiep.refirma.core.common.utility.JWTUtils:268 - JWT expired at: 1796069508"
+        ];
+        var finding = RefirmaLogWatcher.InspectLines(lines);
+        Assert.False(finding.HasTerminalFinding);
+    }
+
+    [Fact]
     public void PinAndResultMonitor_Verifies_NonEmpty_Output_Pdfs()
     {
         string outDir = Path.Combine(Path.GetTempPath(), $"sb-out-{Guid.NewGuid():N}");
         Directory.CreateDirectory(outDir);
         try
         {
+            Assert.False(PinAndResultMonitor.AreAllOutputPdfsReady(outDir, 1));
+
+            // ReFirma batch report PDF must not count toward signed documents
+            string reportPdf = Path.Combine(outDir, "reporteFirma-20261218.pdf");
+            File.WriteAllBytes(reportPdf, "%PDF-1.4\n%%EOF\n"u8.ToArray());
             Assert.False(PinAndResultMonitor.AreAllOutputPdfsReady(outDir, 1));
 
             string pdf = Path.Combine(outDir, "signed.pdf");

@@ -1,6 +1,6 @@
 ; Inno Setup Script for SignerBridge Desktop (Windows 10+ x64, per-user, no admin required)
 #define MyAppName "SignerBridge"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "MPFN / SignerBridge"
 #define MyAppExeName "SignerBridge.Host.exe"
 #define PublishDir "..\publish\win-x64"

@@ -1,5 +1,4 @@
 using System.Net.WebSockets;
-using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
@@ -8,6 +7,7 @@ using SignerBridge.Core.Jobs;
 using SignerBridge.Core.Models;
 using SignerBridge.Core.Storage;
 using SignerBridge.Host.SystemIntegration;
+using SignerBridge.Host.Updates;
 
 namespace SignerBridge.Host.Api;
 
@@ -31,12 +31,25 @@ public static class SignerApiEndpoints
                 providerInfos.Add(new ProviderInfo(p.ProviderId, p.DisplayName, avail.Available, avail.Detail));
             }
 
-            string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+            string version = AppVersionInfo.GetVersion(typeof(SignerApiEndpoints).Assembly);
             return Results.Ok(new HealthResponse("SignerBridge", version, jobs.IsBusy, jobs.ActiveJobId, providerInfos));
+        });
+
+        v1.MapGet("/update/status", (IAutoUpdateCoordinator updater) => Results.Ok(updater.Status));
+
+        v1.MapPost("/update/check", async (IAutoUpdateCoordinator updater, CancellationToken ct) =>
+        {
+            var status = await updater.CheckNowAsync(ct);
+            return Results.Ok(status);
         });
 
         v1.MapPost("/sign/jobs", async (HttpRequest req, JobManager jobs, IArchiveService archiveService, DesktopSessionMonitor sessionMonitor, CancellationToken ct) =>
         {
+            if (jobs.IsUpdating)
+                return Results.Json(
+                    new { error = "UPDATING", detail = "El agente se está actualizando a una nueva versión. Reintente en unos segundos." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+
             if (sessionMonitor.IsSessionLocked)
                 return Results.StatusCode(StatusCodes.Status423Locked);
 
@@ -131,6 +144,7 @@ public static class SignerApiEndpoints
                 return Results.NotFound(new { error = "RESULT_NOT_AVAILABLE" });
 
             byte[] zipBytes = await File.ReadAllBytesAsync(zipPath, ct);
+            jobs.MarkResultDownloaded(jobId);
             if (options.Value.CleanupAfterResultDownload)
                 jobs.DeleteJob(jobId);
 

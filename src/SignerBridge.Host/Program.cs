@@ -12,6 +12,7 @@ using SignerBridge.Host.Api;
 using SignerBridge.Host.Security;
 using SignerBridge.Host.SystemIntegration;
 using SignerBridge.Host.Tray;
+using SignerBridge.Host.Updates;
 using SignerBridge.Providers.ReFirmaPdf;
 
 namespace SignerBridge.Host;
@@ -26,6 +27,15 @@ public partial class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+
+        // Ensure appsettings.json next to the executable is always resolved (e.g., Windows Startup, URI launch, auto-update)
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) &&
+            !Path.GetFileName(Environment.ProcessPath).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            string? exeDir = Path.GetDirectoryName(Environment.ProcessPath);
+            if (!string.IsNullOrWhiteSpace(exeDir) && Directory.Exists(exeDir))
+                Directory.SetCurrentDirectory(exeDir);
+        }
 
         bool headless = args.Contains("--headless", StringComparer.OrdinalIgnoreCase);
         bool mockProvider = args.Contains("--mock", StringComparer.OrdinalIgnoreCase);
@@ -52,27 +62,34 @@ public partial class Program
         var app = BuildWebApp(args, mockProvider);
         var opts = app.Services.GetRequiredService<IOptions<SignerBridgeOptions>>().Value;
         var tokenStore = app.Services.GetRequiredService<DpapiTokenStore>();
+        var updater = app.Services.GetRequiredService<IAutoUpdateCoordinator>();
         tokenStore.GetOrCreateToken();
 
+        string version = AppVersionInfo.GetVersion(typeof(Program).Assembly);
         string logsDir = Path.Combine(opts.DataDirectory, "logs");
         string endpointUrl = $"http://{opts.Host}:{opts.Port}";
 
         try
         {
             app.StartAsync().GetAwaiter().GetResult();
-            Log.Information("SignerBridge iniciado en {Endpoint} (Headless={Headless}, Mock={Mock})", endpointUrl, headless, mockProvider);
+            Log.Information("SignerBridge v{Version} iniciado en {Endpoint} (Headless={Headless}, Mock={Mock})",
+                version, endpointUrl, headless, mockProvider);
 
             if (headless)
             {
+                updater.RegisterShutdownCallback(() => _ = app.StopAsync());
                 app.WaitForShutdownAsync().GetAwaiter().GetResult();
             }
             else
             {
                 using var tray = new TrayApplicationContext(
+                    version,
                     endpointUrl,
                     tokenStore,
                     logsDir,
+                    updater,
                     async () => await app.StopAsync());
+                updater.RegisterShutdownCallback(tray.RequestShutdownFromBackground);
                 Application.Run(tray);
             }
         }
@@ -133,6 +150,14 @@ public partial class Program
                 forceMock: mockProvider ? true : null));
         builder.Services.AddSingleton<ISignerProviderFactory, SignerProviderFactory>();
         builder.Services.AddSingleton<JobManager>();
+        builder.Services.AddSingleton(sp => new AutoUpdateService(
+            sp.GetRequiredService<IOptions<SignerBridgeOptions>>(),
+            sp.GetRequiredService<JobManager>(),
+            sp.GetRequiredService<IHostApplicationLifetime>(),
+            sp.GetRequiredService<ILogger<AutoUpdateService>>(),
+            args));
+        builder.Services.AddSingleton<IAutoUpdateCoordinator>(sp => sp.GetRequiredService<AutoUpdateService>());
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<AutoUpdateService>());
 
         var app = builder.Build();
         app.UseWebSockets();

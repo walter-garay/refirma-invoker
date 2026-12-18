@@ -20,7 +20,20 @@ public sealed class SignerBridgeOptions
     public long MaxUploadBytes { get; set; } = 512L * 1024 * 1024;
     public bool CleanupAfterResultDownload { get; set; } = true;
 
+    public AutoUpdateOptions AutoUpdate { get; set; } = new();
     public Dictionary<string, ProviderConfig> Providers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class AutoUpdateOptions
+{
+    public bool Enabled { get; set; } = true;
+    public string GitHubOwner { get; set; } = "walter-garay";
+    public string GitHubRepo { get; set; } = "refirma-invoker";
+    public string AssetName { get; set; } = "ReFirmaInvoker-win-x64.exe";
+    public int CheckIntervalMinutes { get; set; } = 15;
+    public int InitialDelaySeconds { get; set; } = 15;
+    public bool RequireSha256 { get; set; } = true;
+    public string? ManifestUrlOverride { get; set; }
 }
 
 public sealed class ProviderConfig

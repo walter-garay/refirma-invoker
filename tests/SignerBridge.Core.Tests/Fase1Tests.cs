@@ -168,9 +168,14 @@ public sealed class Fase1Tests : IClassFixture<Fase1Tests.TestHostFactory>
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseSetting("SignerBridge:DataDirectory", _tempDataDir);
+            builder.UseSetting("SignerBridge:AutoUpdate:Enabled", "false");
             builder.ConfigureServices(services =>
             {
-                services.Configure<SignerBridgeOptions>(o => o.DataDirectory = _tempDataDir);
+                services.Configure<SignerBridgeOptions>(o =>
+                {
+                    o.DataDirectory = _tempDataDir;
+                    o.AutoUpdate.Enabled = false;
+                });
                 services.RemoveAll<ISignerProvider>();
                 services.AddSingleton<ISignerProvider>(sp =>
                     new ReFirmaPdfProvider(sp.GetRequiredService<IOptions<SignerBridgeOptions>>(), forceMock: true));

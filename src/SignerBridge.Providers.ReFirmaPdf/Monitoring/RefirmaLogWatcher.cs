@@ -87,7 +87,8 @@ public sealed class RefirmaLogWatcher
 
             if ((line.Contains(" ERROR ", StringComparison.OrdinalIgnoreCase) ||
                  line.Contains("RuntimeException:", StringComparison.OrdinalIgnoreCase)) &&
-                !line.Contains("DniePeruSignPinDialog cancelled", StringComparison.OrdinalIgnoreCase))
+                !line.Contains("DniePeruSignPinDialog cancelled", StringComparison.OrdinalIgnoreCase) &&
+                !line.Contains("JWTUtils:", StringComparison.OrdinalIgnoreCase))
             {
                 return new LogInspectionResult(
                     HasTerminalFinding: true,
@@ -97,6 +98,35 @@ public sealed class RefirmaLogWatcher
         }
 
         return new LogInspectionResult(HasTerminalFinding: false);
+    }
+
+    public static bool HasBatchSigningActivity(IEnumerable<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            if (line.Contains("SignInBatchThread", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Preparing the job", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Executing the job", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Iniciando creación de firma", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Documento guardado:", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool HasBatchSigningFinished(IEnumerable<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            if (line.Contains("SignOnBatch thread END", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("3. Building the report ... END", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string ExtractLogMessage(string line)

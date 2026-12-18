@@ -1,0 +1,124 @@
+name: Build & Release ReFirma Invoker
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión semántica a publicar (ej. 1.1.0, sin prefijo v)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Test & Publish (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve version and tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $raw = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+          } else {
+            $raw = "${{ github.ref_name }}".Trim().TrimStart('v', 'V')
+          }
+
+          if ($raw -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Versión inválida '$raw'. Usa formato semántico X.Y.Z (ejemplo: 1.1.0)."
+          }
+
+          $tag = "v$raw"
+          echo "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          echo "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Publishing ReFirma Invoker $tag (version=$raw)"
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: |
+          dotnet test SignerBridge.sln -c Release --verbosity normal
+
+      - name: Publish single-file win-x64 executable
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "artifacts/publish"
+          dotnet publish src/SignerBridge.Host/SignerBridge.Host.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:Version=$ver `
+            -p:AssemblyVersion="$ver.0" `
+            -p:FileVersion="$ver.0" `
+            -p:InformationalVersion=$ver `
+            -o $outDir
+
+          New-Item -ItemType Directory -Path "artifacts/release" -Force | Out-Null
+          Copy-Item "$outDir/SignerBridge.Host.exe" "artifacts/release/ReFirmaInvoker-win-x64.exe" -Force
+
+          $zipStage = "artifacts/zip-stage"
+          New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+          Copy-Item "artifacts/release/ReFirmaInvoker-win-x64.exe" "$zipStage/ReFirmaInvoker-win-x64.exe" -Force
+          Copy-Item "src/SignerBridge.Host/appsettings.json" "$zipStage/appsettings.json" -Force
+          Compress-Archive -Path "$zipStage/*" -DestinationPath "artifacts/release/ReFirmaInvoker-win-x64.zip" -Force
+
+      - name: Generate SHA256SUMS.txt and latest.json
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+
+          $exeHash = (Get-FileHash "artifacts/release/ReFirmaInvoker-win-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash "artifacts/release/ReFirmaInvoker-win-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          @(
+            "$exeHash  ReFirmaInvoker-win-x64.exe"
+            "$zipHash  ReFirmaInvoker-win-x64.zip"
+          ) | Set-Content -Path "artifacts/release/SHA256SUMS.txt" -Encoding ascii
+
+          $manifest = [ordered]@{
+            version     = $ver
+            tag         = $tag
+            publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            assetName   = "ReFirmaInvoker-win-x64.exe"
+            downloadUrl = "https://github.com/$repo/releases/download/$tag/ReFirmaInvoker-win-x64.exe"
+            sha256      = $exeHash
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "artifacts/release/latest.json" -Encoding utf8
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content "artifacts/release/SHA256SUMS.txt"
+          Write-Host "=== latest.json ==="
+          Get-Content "artifacts/release/latest.json"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ReFirma Invoker ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            artifacts/release/ReFirmaInvoker-win-x64.exe
+            artifacts/release/ReFirmaInvoker-win-x64.zip
+            artifacts/release/SHA256SUMS.txt
+            artifacts/release/latest.json

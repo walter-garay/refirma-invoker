@@ -68,7 +68,7 @@ public sealed record PositionOptions
 
 public sealed record TimeoutOptions
 {
-    public int AppStartupSec { get; init; } = 45;
+    public int AppStartupSec { get; init; } = 60;
     public int UserPinSec { get; init; } = 180;
     public int SigningSec { get; init; } = 120;
 }
@@ -113,3 +113,23 @@ public sealed record SignResultManifest(
     DateTimeOffset CompletedAt,
     int FilesCount,
     IReadOnlyList<SignedFileEntry> Files);
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AutoUpdateState
+{
+    IDLE,
+    CHECKING,
+    UP_TO_DATE,
+    DOWNLOADING,
+    WAITING_FOR_IDLE,
+    INSTALLING,
+    ERROR,
+    DISABLED
+}
+
+public sealed record AutoUpdateStatus(
+    string CurrentVersion,
+    AutoUpdateState State,
+    string Message,
+    string? AvailableVersion = null,
+    DateTimeOffset? LastCheckedAt = null);

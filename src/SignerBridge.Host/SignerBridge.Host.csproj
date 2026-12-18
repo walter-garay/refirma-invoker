@@ -16,4 +16,7 @@
     <ProjectReference Include="..\SignerBridge.Core\SignerBridge.Core.csproj" />
     <ProjectReference Include="..\SignerBridge.Providers.ReFirmaPdf\SignerBridge.Providers.ReFirmaPdf.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SignerBridge.Core.Tests" />
+  </ItemGroup>
 </Project>

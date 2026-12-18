@@ -16,8 +16,10 @@ Diseñado con arquitectura modular extensible (`ISignerProvider`) para incorpora
   - Control directo del árbol Java Swing mediante **Java Access Bridge 64-bit (`WindowsAccessBridge-64.dll`)** en hilo STA dedicado (`PerMonitorV2` DPI aware).
   - Selección de certificado por **APELLIDOS Nombres**, **FIR** o **SN (Serial)**, motivo, sello visible, nivel PAdES y coordenadas **X / Y** o grilla.
   - Monitoreo híbrido **UI + `refirma-pdf.log`** para detectar éxito, cancelación de usuario, PIN incorrecto/bloqueado o errores TSL.
-- **System Tray & Resiliencia Windows:**
-  - Corre en la bandeja del sistema en sesión interactiva (instancia única), con copiado rápido del token, visor de logs, auto-arranque opcional y protocolo `signer-bridge://wake`.
+- **System Tray, versión visible & Auto-actualización:**
+  - Corre en la bandeja del sistema mostrando la versión activa (`ReFirma Invoker vX.Y.Z`) en el tooltip, menú contextual y endpoint `/v1/health`.
+  - Verifica automáticamente nuevas versiones publicadas en **GitHub Releases** (validando checksum **SHA-256**), espera a que termine cualquier firma en curso antes de reiniciar y se reemplaza en el sitio con respaldo automático (`.bak`).
+  - Incluye opción manual **Buscar actualizaciones**, copiado rápido del token, visor de logs, auto-arranque opcional y protocolo `signer-bridge://wake`.
 
 ---
 
@@ -63,3 +65,19 @@ dotnet test SignerBridge.sln -c Release
 # Publicar ejecutable único autocontenido (win-x64)
 .\scripts\publish-win-x64.ps1 -SingleFile
 ```
+
+---
+
+## Despliegue de Nuevas Versiones (GitHub Actions + Auto-Actualización)
+
+El workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila, ejecuta las pruebas, genera `ReFirmaInvoker-win-x64.exe`, `ReFirmaInvoker-win-x64.zip`, `SHA256SUMS.txt` y `latest.json`, y publica el **GitHub Release** automáticamente.
+
+Para desplegar una nueva versión a todos los agentes instalados:
+
+```powershell
+# 1. Actualizar <Version> en Directory.Build.props y hacer commit
+git tag v1.2.0
+git push origin main --tags
+```
+
+También puedes dispararlo manualmente desde **GitHub -> Actions -> Build & Release ReFirma Invoker -> Run workflow** indicando el número de versión (ej. `1.2.0`). Los agentes instalados detectarán la nueva publicación en su siguiente ciclo (o al pulsar **Buscar actualizaciones** en la bandeja), esperarán a que termine cualquier firma activa y se actualizarán solos.

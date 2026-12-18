@@ -116,6 +116,8 @@ public sealed class ArchiveService : IArchiveService
     {
         var pdfFiles = Directory.Exists(outputDir)
             ? Directory.GetFiles(outputDir, "*.pdf", SearchOption.TopDirectoryOnly)
+                .Where(f => !Path.GetFileName(f).StartsWith("reporteFirma-", StringComparison.OrdinalIgnoreCase))
+                .ToArray()
             : [];
 
         var entries = new List<SignedFileEntry>(pdfFiles.Length);

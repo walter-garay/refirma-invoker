@@ -6,8 +6,8 @@ using SignerBridge.Providers.ReFirmaPdf.Jab;
 namespace SignerBridge.Providers.ReFirmaPdf.Monitoring;
 
 /// <summary>
-/// Hybrid UI + Log monitor that waits for manual PIN entry and detects completion,
-/// cancellation, cryptographic errors, or timeouts.
+/// Hybrid UI + Log monitor that waits for manual PIN entry (Java DNIe or native Windows/token prompt,
+/// or direct signing for soft certificates) and detects completion, cancellation, cryptographic errors, or timeouts.
 /// </summary>
 internal static class PinAndResultMonitor
 {
@@ -15,14 +15,21 @@ internal static class PinAndResultMonitor
         JabSession jab,
         RefirmaLogWatcher logWatcher,
         SignJobContext context,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool pinDialogDetected = true)
     {
         int expectedCount = context.InputPdfFiles.Count;
         var pinTimeout = TimeSpan.FromSeconds(context.Payload.Timeouts.UserPinSec);
         var signingTimeout = TimeSpan.FromSeconds(context.Payload.Timeouts.SigningSec);
 
-        bool pinDialogClosed = false;
+        bool pinDialogClosed = !pinDialogDetected;
+        bool signingActivitySeen = !pinDialogDetected;
         var phaseWatch = Stopwatch.StartNew();
+
+        if (!pinDialogDetected)
+        {
+            context.ReportProgress(SignJobStatus.SIGNING_IN_PROGRESS, "Firmando documentos en lote...");
+        }
 
         while (true)
         {
@@ -30,6 +37,9 @@ internal static class PinAndResultMonitor
 
             // 1. Check log lines appended since job start
             var newLines = logWatcher.ReadNewLines();
+            if (RefirmaLogWatcher.HasBatchSigningActivity(newLines))
+                signingActivitySeen = true;
+
             var logFinding = RefirmaLogWatcher.InspectLines(newLines);
             if (logFinding.HasTerminalFinding)
             {
@@ -53,14 +63,20 @@ internal static class PinAndResultMonitor
                     Cancelled: true);
             }
 
-            // 3. Track PIN dialog state
-            var pinWin = await jab.FindJavaWindowAsync(
-                t => t.Contains("DNIe", StringComparison.OrdinalIgnoreCase) || t.Contains("PIN", StringComparison.OrdinalIgnoreCase), ct)
+            // 3. Track PIN dialog state (Java DNIe/PIN or native Windows/token PIN)
+            var javaPinWin = await jab.FindJavaWindowAsync(
+                (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                            (t.Contains("DNIe", StringComparison.OrdinalIgnoreCase) || t.Contains("PIN", StringComparison.OrdinalIgnoreCase)), ct)
                 .ConfigureAwait(false);
+            var nativePinWin = javaPinWin is null
+                ? await jab.FindNativePinWindowAsync(ct).ConfigureAwait(false)
+                : null;
+
+            bool anyPinOpen = javaPinWin is not null || nativePinWin is not null;
 
             if (!pinDialogClosed)
             {
-                if (pinWin is null)
+                if (!anyPinOpen)
                 {
                     pinDialogClosed = true;
                     phaseWatch.Restart();
@@ -68,7 +84,8 @@ internal static class PinAndResultMonitor
                 }
                 else if (phaseWatch.Elapsed > pinTimeout)
                 {
-                    await TryCancelPinDialogAsync(jab, pinWin.Value, ct).ConfigureAwait(false);
+                    if (javaPinWin is not null)
+                        await TryCancelPinDialogAsync(jab, javaPinWin.Value, ct).ConfigureAwait(false);
                     return new SignExecutionResult(
                         Success: false,
                         ErrorCode: SignErrorCode.TIMEOUT,
@@ -78,11 +95,64 @@ internal static class PinAndResultMonitor
             }
             else
             {
-                // 4. Post-PIN: check for alert modal (success or error) and physical output files
+                // If a native/Java PIN dialog reappears (e.g., per-document or retry), reset wait state
+                if (anyPinOpen)
+                {
+                    pinDialogClosed = false;
+                    phaseWatch.Restart();
+                    context.ReportProgress(SignJobStatus.WAITING_USER_PIN, "Esperando que el usuario ingrese el PIN de Firma en ReFirma PDF...");
+                    await Task.Delay(400, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                // 4a. Check SigningBatchProgressDialog ("ReFirma PDF - Firma en lote")
+                var progressWin = await jab.FindJavaWindowAsync(
+                    (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                                (t.Contains("Firma en lote", StringComparison.OrdinalIgnoreCase) ||
+                                 t.Contains("Firma digital en lote", StringComparison.OrdinalIgnoreCase)) &&
+                                !t.Contains("Parámetros", StringComparison.OrdinalIgnoreCase) &&
+                                !t.Contains("Declaración", StringComparison.OrdinalIgnoreCase), ct)
+                    .ConfigureAwait(false);
+
+                if (progressWin is not null)
+                {
+                    signingActivitySeen = true;
+                    string progressText = await ReadDialogLabelsAsync(jab, progressWin.Value, ct).ConfigureAwait(false);
+                    var finalizarBtn = await jab.FindNodeAsync(progressWin.Value, n =>
+                        n.Info.role_en_US == "push button" &&
+                        n.Info.name.Equals("Finalizar", StringComparison.OrdinalIgnoreCase) &&
+                        n.Info.states_en_US.Contains("enabled", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
+
+                    bool batchFinishedUi =
+                        progressText.Contains("finalizado", StringComparison.OrdinalIgnoreCase) ||
+                        progressText.Contains("ver el reporte", StringComparison.OrdinalIgnoreCase);
+
+                    if (batchFinishedUi && finalizarBtn is not null)
+                    {
+                        await jab.BringToForegroundAsync(progressWin.Value.Hwnd, ct).ConfigureAwait(false);
+                        await Task.Delay(120, ct).ConfigureAwait(false);
+                        await jab.ClickNodeCenterAsync(finalizarBtn.Value, ct).ConfigureAwait(false);
+                        await Task.Delay(400, ct).ConfigureAwait(false);
+                    }
+                    else if (LooksLikeErrorDialog(progressText) && finalizarBtn is not null && !AreAllOutputPdfsReady(context.OutputDirectory, expectedCount))
+                    {
+                        await jab.BringToForegroundAsync(progressWin.Value.Hwnd, ct).ConfigureAwait(false);
+                        await jab.ClickNodeCenterAsync(finalizarBtn.Value, ct).ConfigureAwait(false);
+                        var errCode = ClassifyUiError(progressText);
+                        return new SignExecutionResult(
+                            Success: false,
+                            ErrorCode: errCode,
+                            ErrorDetail: progressText,
+                            Cancelled: errCode == SignErrorCode.USER_CANCELLED_PIN);
+                    }
+                }
+
+                // 4b. Check for alert / error modal ("ReFirma PDF", "Error", "Advertencia")
                 var alertWin = await jab.FindJavaWindowAsync(
-                    t => t.Equals("ReFirma PDF", StringComparison.OrdinalIgnoreCase) ||
-                         t.Contains("Error", StringComparison.OrdinalIgnoreCase) ||
-                         t.Contains("Firma digital en lote", StringComparison.OrdinalIgnoreCase), ct)
+                    (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                                (t.Equals("ReFirma PDF", StringComparison.OrdinalIgnoreCase) ||
+                                 t.Contains("Error", StringComparison.OrdinalIgnoreCase) ||
+                                 t.Contains("Advertencia", StringComparison.OrdinalIgnoreCase)), ct)
                     .ConfigureAwait(false);
 
                 if (alertWin is not null)
@@ -103,13 +173,26 @@ internal static class PinAndResultMonitor
                     }
                 }
 
-                // If PIN dialog closed, no error modal is shown, 0 PDFs generated and >5s elapsed, user likely cancelled PIN dialog directly
-                if (phaseWatch.Elapsed.TotalSeconds > 5 &&
-                    !Directory.EnumerateFiles(context.OutputDirectory, "*.pdf").Any())
+                // 4c. Check physical output PDFs (excluding ReFirma's reporteFirma-*.pdf)
+                if (AreAllOutputPdfsReady(context.OutputDirectory, expectedCount))
+                {
+                    // Close batch progress dialog cleanly if still open
+                    await DismissBatchProgressIfFinishedAsync(jab, ct).ConfigureAwait(false);
+                    await DismissAnyAlertModalAsync(jab, ct).ConfigureAwait(false);
+                    return new SignExecutionResult(Success: true);
+                }
+
+                // 4d. If PIN dialog closed, no signing progress/activity started, 0 signed PDFs and >8s elapsed,
+                //     user likely cancelled the PIN dialog directly.
+                if (!signingActivitySeen &&
+                    progressWin is null &&
+                    phaseWatch.Elapsed.TotalSeconds > 8 &&
+                    !GetSignedPdfFiles(context.OutputDirectory).Any())
                 {
                     var batchStillOpen = await jab.FindJavaWindowAsync(
-                        t => t.Contains("Parámetros de firma", StringComparison.OrdinalIgnoreCase) ||
-                             t.Contains("Declaración", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
+                        (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                                    (t.Contains("Parámetros de firma", StringComparison.OrdinalIgnoreCase) ||
+                                     t.Contains("Declaración", StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
                     if (batchStillOpen is null)
                     {
                         return new SignExecutionResult(
@@ -118,12 +201,6 @@ internal static class PinAndResultMonitor
                             ErrorDetail: "El usuario canceló o cerró el diálogo de PIN sin generar documentos firmados.",
                             Cancelled: true);
                     }
-                }
-
-                if (AreAllOutputPdfsReady(context.OutputDirectory, expectedCount))
-                {
-                    await DismissAnyAlertModalAsync(jab, ct).ConfigureAwait(false);
-                    return new SignExecutionResult(Success: true);
                 }
 
                 if (phaseWatch.Elapsed > signingTimeout)
@@ -145,7 +222,7 @@ internal static class PinAndResultMonitor
         if (!Directory.Exists(outputDirectory))
             return false;
 
-        var files = Directory.GetFiles(outputDirectory, "*.pdf", SearchOption.TopDirectoryOnly);
+        var files = GetSignedPdfFiles(outputDirectory).ToArray();
         if (files.Length < expectedCount)
             return false;
 
@@ -166,6 +243,18 @@ internal static class PinAndResultMonitor
         return true;
     }
 
+    public static bool IsReFirmaReportPdf(string filePath)
+        => Path.GetFileName(filePath).StartsWith("reporteFirma-", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> GetSignedPdfFiles(string outputDirectory)
+    {
+        if (!Directory.Exists(outputDirectory))
+            return [];
+
+        return Directory.EnumerateFiles(outputDirectory, "*.pdf", SearchOption.TopDirectoryOnly)
+            .Where(f => !IsReFirmaReportPdf(f));
+    }
+
     private static async Task<string> ReadDialogLabelsAsync(JabSession jab, JavaWindow win, CancellationToken ct)
     {
         var nodes = await jab.FindAllNodesAsync(win, n =>
@@ -173,10 +262,24 @@ internal static class PinAndResultMonitor
         return string.Join(" ", nodes.Select(n => n.Info.name.Trim()).Distinct());
     }
 
+    private static async Task DismissBatchProgressIfFinishedAsync(JabSession jab, CancellationToken ct)
+    {
+        var progressWin = await jab.FindJavaWindowAsync(
+            (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                        t.Contains("Firma en lote", StringComparison.OrdinalIgnoreCase) &&
+                        !t.Contains("Parámetros", StringComparison.OrdinalIgnoreCase) &&
+                        !t.Contains("Declaración", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
+        if (progressWin is null)
+            return;
+
+        await DismissDialogAsync(jab, progressWin.Value, ct).ConfigureAwait(false);
+    }
+
     private static async Task DismissAnyAlertModalAsync(JabSession jab, CancellationToken ct)
     {
         var alertWin = await jab.FindJavaWindowAsync(
-            t => t.Equals("ReFirma PDF", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
+            (t, cls) => cls.Contains("SunAwtDialog", StringComparison.Ordinal) &&
+                        t.Equals("ReFirma PDF", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
         if (alertWin is not null)
             await DismissDialogAsync(jab, alertWin.Value, ct).ConfigureAwait(false);
     }
@@ -185,12 +288,16 @@ internal static class PinAndResultMonitor
     {
         var btn = await jab.FindNodeAsync(win, n =>
             n.Info.role_en_US == "push button" &&
-            (n.Info.name.Equals("Aceptar", StringComparison.OrdinalIgnoreCase) ||
+            n.Info.states_en_US.Contains("enabled", StringComparison.OrdinalIgnoreCase) &&
+            (n.Info.name.Equals("Finalizar", StringComparison.OrdinalIgnoreCase) ||
+             n.Info.name.Equals("Aceptar", StringComparison.OrdinalIgnoreCase) ||
              n.Info.name.Equals("Cerrar", StringComparison.OrdinalIgnoreCase) ||
              n.Info.name.Equals("OK", StringComparison.OrdinalIgnoreCase)), ct).ConfigureAwait(false);
 
         if (btn is not null)
         {
+            await jab.BringToForegroundAsync(win.Hwnd, ct).ConfigureAwait(false);
+            await Task.Delay(120, ct).ConfigureAwait(false);
             await jab.ClickNodeCenterAsync(btn.Value, ct).ConfigureAwait(false);
             await Task.Delay(300, ct).ConfigureAwait(false);
         }
@@ -202,6 +309,8 @@ internal static class PinAndResultMonitor
             n.Info.role_en_US == "push button" && n.Info.name.Equals("Cancelar", StringComparison.OrdinalIgnoreCase), ct).ConfigureAwait(false);
         if (cancelBtn is not null)
         {
+            await jab.BringToForegroundAsync(pinWin.Hwnd, ct).ConfigureAwait(false);
+            await Task.Delay(120, ct).ConfigureAwait(false);
             await jab.ClickNodeCenterAsync(cancelBtn.Value, ct).ConfigureAwait(false);
             await Task.Delay(400, ct).ConfigureAwait(false);
             await DismissAnyAlertModalAsync(jab, ct).ConfigureAwait(false);
@@ -213,6 +322,7 @@ internal static class PinAndResultMonitor
            text.Contains("incorrecto", StringComparison.OrdinalIgnoreCase) ||
            text.Contains("bloquead", StringComparison.OrdinalIgnoreCase) ||
            text.Contains("no se pudo", StringComparison.OrdinalIgnoreCase) ||
+           text.Contains("no fue posible", StringComparison.OrdinalIgnoreCase) ||
            text.Contains("fall", StringComparison.OrdinalIgnoreCase) ||
            text.Contains("cancel", StringComparison.OrdinalIgnoreCase);
 
