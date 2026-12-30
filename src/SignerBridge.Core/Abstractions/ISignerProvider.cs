@@ -19,6 +19,7 @@ public sealed class SignJobContext
     public required SignJobPayload Payload { get; init; }
     public required IReadOnlyList<string> InputPdfFiles { get; init; }
     public required Action<SignJobStatus, string> ReportProgress { get; init; }
+    public Action<int>? ReportSignedProgress { get; init; }
 }
 
 public interface ISignerProvider
@@ -33,4 +34,10 @@ public interface ISignerProvider
 public interface IProviderCertificateScanner
 {
     Task<IReadOnlyList<DetectedCertificateInfo>> ListCertificatesFromAppAsync(CancellationToken ct = default);
+}
+
+public interface IPreWarmableSignerProvider
+{
+    Task<bool> PrepareSessionAsync(string jobId, SignJobPayload payload, CancellationToken ct);
+    Task AbortPreparedSessionAsync(string jobId, string reason, CancellationToken ct = default);
 }

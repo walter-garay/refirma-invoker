@@ -13,7 +13,7 @@ namespace SignerBridge.Providers.ReFirmaPdf;
 /// <summary>
 /// ReFirma PDF 1.6 automation provider using Java Access Bridge 64-bit on a dedicated STA message pump.
 /// </summary>
-public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateScanner, IDisposable
+public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateScanner, IPreWarmableSignerProvider, IDisposable
 {
     public const string Id = "refirma-pdf";
 
@@ -23,6 +23,9 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateSc
     private readonly bool _mockExecution;
     private readonly ILogger<ReFirmaPdfProvider>? _logger;
     private readonly Lazy<JabStaDispatcher> _staDispatcher;
+    private readonly object _preWarmSync = new();
+    private string? _preWarmedJobId;
+    private bool _hasUnclosedPreWarm;
 
     public ReFirmaPdfProvider(
         IOptions<SignerBridgeOptions> options,
@@ -75,8 +78,106 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateSc
         return Task.FromResult(new ProviderAvailability(true, "ReFirma PDF 1.6 y JAB 64-bit disponibles."));
     }
 
+    public async Task<bool> PrepareSessionAsync(string jobId, SignJobPayload payload, CancellationToken ct)
+    {
+        lock (_preWarmSync)
+        {
+            _preWarmedJobId = jobId;
+            _hasUnclosedPreWarm = true;
+        }
+
+        if (_mockExecution)
+        {
+            await Task.Delay(30, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        if (!File.Exists(_appRefPath))
+        {
+            ClearPreWarmState(jobId);
+            return false;
+        }
+
+        JabAccessibilityHelper.EnsureJabEnabled(_jreBinPath);
+        var jab = new JabSession(_staDispatcher.Value);
+
+        try
+        {
+            var mainWin = await EnsureMainWindowReadyAsync(
+                jab,
+                TimeSpan.FromSeconds(payload.Timeouts.AppStartupSec),
+                ct).ConfigureAwait(false);
+
+            if (mainWin is null)
+            {
+                await ForceCloseReFirmaAsync(jab, "pre-apertura fallida sin ventana principal", CancellationToken.None).ConfigureAwait(false);
+                ClearPreWarmState(jobId);
+                return false;
+            }
+
+            var batchWin = await OpenBatchDialogAsync(jab, mainWin.Value, ct).ConfigureAwait(false);
+            return batchWin is not null || mainWin is not null;
+        }
+        catch (OperationCanceledException)
+        {
+            ClearPreWarmState(jobId);
+            await ForceCloseReFirmaAsync(jab, "cancelación durante pre-apertura", CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Pre-apertura de ReFirma PDF para job {JobId} no pudo completarse.", jobId);
+            ClearPreWarmState(jobId);
+            await ForceCloseReFirmaAsync(jab, "error durante pre-apertura", CancellationToken.None).ConfigureAwait(false);
+            return false;
+        }
+    }
+
+    public async Task AbortPreparedSessionAsync(string jobId, string reason, CancellationToken ct = default)
+    {
+        bool shouldClose;
+        lock (_preWarmSync)
+        {
+            shouldClose = _hasUnclosedPreWarm && string.Equals(_preWarmedJobId, jobId, StringComparison.Ordinal);
+            if (shouldClose)
+            {
+                _preWarmedJobId = null;
+                _hasUnclosedPreWarm = false;
+            }
+        }
+
+        if (!shouldClose || _mockExecution)
+            return;
+
+        var jab = new JabSession(_staDispatcher.Value);
+        await ForceCloseReFirmaAsync(jab, reason, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private void ClearPreWarmState(string jobId)
+    {
+        lock (_preWarmSync)
+        {
+            if (string.Equals(_preWarmedJobId, jobId, StringComparison.Ordinal))
+            {
+                _preWarmedJobId = null;
+                _hasUnclosedPreWarm = false;
+            }
+        }
+    }
+
     public async Task<SignExecutionResult> ExecuteBatchSignAsync(SignJobContext context, CancellationToken ct)
     {
+        bool hasPreWarm;
+        lock (_preWarmSync)
+        {
+            hasPreWarm = _hasUnclosedPreWarm && string.Equals(_preWarmedJobId, context.JobId, StringComparison.Ordinal);
+            if (hasPreWarm)
+            {
+                _preWarmedJobId = null;
+                _hasUnclosedPreWarm = false;
+            }
+        }
+
         if (_mockExecution)
             return await ExecuteMockAsync(context, ct).ConfigureAwait(false);
 
@@ -96,7 +197,7 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateSc
             operation: async () =>
             {
                 // Phase 3: Launch / Attach + Batch Configuration + Legal Declaration -> Reach PIN Dialog or Signing
-                var (prePinResult, pinDialogDetected) = await ExecutePrePinFlowAsync(jab, logWatcher, context, ct).ConfigureAwait(false);
+                var (prePinResult, pinDialogDetected) = await ExecutePrePinFlowAsync(jab, logWatcher, context, hasPreWarm, ct).ConfigureAwait(false);
                 if (!prePinResult.Success)
                     return prePinResult;
 
@@ -242,19 +343,43 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateSc
         JabSession jab,
         RefirmaLogWatcher logWatcher,
         SignJobContext context,
+        bool hasPreWarm,
         CancellationToken ct)
     {
         var timeouts = context.Payload.Timeouts;
 
-        // 1. Launch or attach to clean ReFirma PDF 1.6 main frame
-        context.ReportProgress(SignJobStatus.LAUNCHING_APP, "Iniciando ReFirma PDF 1.6...");
-        var mainWin = await EnsureMainWindowReadyAsync(jab, TimeSpan.FromSeconds(timeouts.AppStartupSec), ct).ConfigureAwait(false);
-        if (mainWin is null)
-            return (new SignExecutionResult(false, SignErrorCode.TIMEOUT, "No se pudo abrir o detectar la ventana principal de ReFirma PDF 1.6.", TimedOut: true), false);
+        JavaWindow? batchWin = null;
+        if (hasPreWarm)
+        {
+            batchWin = await FindBatchDialogAsync(jab, ct).ConfigureAwait(false);
+            if (batchWin is not null)
+            {
+                context.ReportProgress(SignJobStatus.CONFIGURING_BATCH, "Configurando parámetros de firma en lote...");
+            }
+            else
+            {
+                var preWarmedMain = await FindMainFrameAsync(jab, ct).ConfigureAwait(false);
+                if (preWarmedMain is not null)
+                {
+                    context.ReportProgress(SignJobStatus.CONFIGURING_BATCH, "Abriendo módulo de firma digital en lote...");
+                    batchWin = await OpenBatchDialogAsync(jab, preWarmedMain.Value, ct).ConfigureAwait(false);
+                }
+            }
+        }
 
-        // 2. Navigate Archivo -> Firmar en lote...
-        context.ReportProgress(SignJobStatus.CONFIGURING_BATCH, "Abriendo módulo de firma digital en lote...");
-        var batchWin = await OpenBatchDialogAsync(jab, mainWin.Value, ct).ConfigureAwait(false);
+        if (batchWin is null)
+        {
+            // 1. Launch or attach to clean ReFirma PDF 1.6 main frame
+            context.ReportProgress(SignJobStatus.LAUNCHING_APP, "Iniciando ReFirma PDF 1.6...");
+            var mainWin = await EnsureMainWindowReadyAsync(jab, TimeSpan.FromSeconds(timeouts.AppStartupSec), ct).ConfigureAwait(false);
+            if (mainWin is null)
+                return (new SignExecutionResult(false, SignErrorCode.TIMEOUT, "No se pudo abrir o detectar la ventana principal de ReFirma PDF 1.6.", TimedOut: true), false);
+
+            // 2. Navigate Archivo -> Firmar en lote...
+            context.ReportProgress(SignJobStatus.CONFIGURING_BATCH, "Abriendo módulo de firma digital en lote...");
+            batchWin = await OpenBatchDialogAsync(jab, mainWin.Value, ct).ConfigureAwait(false);
+        }
+
         if (batchWin is null)
             return (new SignExecutionResult(false, SignErrorCode.UI_AUTOMATION_ERROR, "No se abrió el diálogo 'Parámetros de firma digital en lote'."), false);
 
@@ -1124,11 +1249,14 @@ public sealed class ReFirmaPdfProvider : ISignerProvider, IProviderCertificateSc
         await Task.Delay(120, ct).ConfigureAwait(false);
 
         context.ReportProgress(SignJobStatus.SIGNING_IN_PROGRESS, "Generando documentos firmados (simulación)...");
+        int signedCount = 0;
         foreach (var inFile in context.InputPdfFiles)
         {
             ct.ThrowIfCancellationRequested();
             string dest = Path.Combine(context.OutputDirectory, Path.GetFileName(inFile));
             File.Copy(inFile, dest, overwrite: true);
+            signedCount++;
+            context.ReportSignedProgress?.Invoke(signedCount);
         }
 
         return new SignExecutionResult(Success: true);

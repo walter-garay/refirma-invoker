@@ -25,9 +25,11 @@ internal static class PinAndResultMonitor
         bool pinDialogClosed = !pinDialogDetected;
         bool signingActivitySeen = !pinDialogDetected;
         var phaseWatch = Stopwatch.StartNew();
+        var progressTracker = new SigningProgressTracker();
 
         if (!pinDialogDetected)
         {
+            progressTracker.ResetActivity();
             context.ReportProgress(SignJobStatus.SIGNING_IN_PROGRESS, "Firmando documentos en lote...");
         }
 
@@ -80,6 +82,7 @@ internal static class PinAndResultMonitor
                 {
                     pinDialogClosed = true;
                     phaseWatch.Restart();
+                    progressTracker.ResetActivity();
                     context.ReportProgress(SignJobStatus.SIGNING_IN_PROGRESS, "PIN procesado; firmando documentos en lote...");
                 }
                 else if (phaseWatch.Elapsed > pinTimeout)
@@ -100,9 +103,17 @@ internal static class PinAndResultMonitor
                 {
                     pinDialogClosed = false;
                     phaseWatch.Restart();
+                    progressTracker.ResetActivity();
                     context.ReportProgress(SignJobStatus.WAITING_USER_PIN, "Esperando que el usuario ingrese el PIN de Firma en ReFirma PDF...");
                     await Task.Delay(400, ct).ConfigureAwait(false);
                     continue;
+                }
+
+                int readyCount = CountReadyOutputPdfs(context.OutputDirectory);
+                if (progressTracker.TryAdvance(readyCount, context.ReportSignedProgress))
+                {
+                    signingActivitySeen = true;
+                    phaseWatch.Restart();
                 }
 
                 // 4a. Check SigningBatchProgressDialog ("ReFirma PDF - Firma en lote")
@@ -174,7 +185,7 @@ internal static class PinAndResultMonitor
                 }
 
                 // 4c. Check physical output PDFs (excluding ReFirma's reporteFirma-*.pdf)
-                if (AreAllOutputPdfsReady(context.OutputDirectory, expectedCount))
+                if (readyCount >= expectedCount || AreAllOutputPdfsReady(context.OutputDirectory, expectedCount))
                 {
                     // Close batch progress dialog cleanly if still open
                     await DismissBatchProgressIfFinishedAsync(jab, ct).ConfigureAwait(false);
@@ -205,10 +216,14 @@ internal static class PinAndResultMonitor
 
                 if (phaseWatch.Elapsed > signingTimeout)
                 {
+                    string timeoutDetail = progressTracker.LastSignedCount > 0
+                        ? $"Tiempo de espera por inactividad agotado tras firmar {progressTracker.LastSignedCount} de {expectedCount} documento(s)."
+                        : "Tiempo de espera agotado esperando la generación de los PDFs firmados.";
+
                     return new SignExecutionResult(
                         Success: false,
                         ErrorCode: SignErrorCode.TIMEOUT,
-                        ErrorDetail: "Tiempo de espera agotado esperando la generación de los PDFs firmados.",
+                        ErrorDetail: timeoutDetail,
                         TimedOut: true);
                 }
             }
@@ -217,30 +232,76 @@ internal static class PinAndResultMonitor
         }
     }
 
-    public static bool AreAllOutputPdfsReady(string outputDirectory, int expectedCount)
+    public static int CountReadyOutputPdfs(string outputDirectory)
     {
         if (!Directory.Exists(outputDirectory))
-            return false;
+            return 0;
 
-        var files = GetSignedPdfFiles(outputDirectory).ToArray();
-        if (files.Length < expectedCount)
-            return false;
-
-        foreach (var file in files)
+        int ready = 0;
+        foreach (var file in GetSignedPdfFiles(outputDirectory))
         {
             try
             {
                 var fi = new FileInfo(file);
-                if (fi.Length == 0) return false;
+                if (fi.Length == 0)
+                    continue;
+
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+                ready++;
             }
             catch (IOException)
             {
-                return false; // Still being written by ReFirma
+                // Still being written by ReFirma
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Still locked by ReFirma
             }
         }
 
-        return true;
+        return ready;
+    }
+
+    public static bool AreAllOutputPdfsReady(string outputDirectory, int expectedCount)
+    {
+        if (expectedCount <= 0)
+            return Directory.Exists(outputDirectory);
+
+        return CountReadyOutputPdfs(outputDirectory) >= expectedCount;
+    }
+
+    internal sealed class SigningProgressTracker
+    {
+        private long _lastActivityTick;
+
+        public SigningProgressTracker(long? initialTimestamp = null)
+        {
+            _lastActivityTick = initialTimestamp ?? Stopwatch.GetTimestamp();
+        }
+
+        public int LastSignedCount { get; private set; }
+
+        public void ResetActivity(long? timestamp = null)
+        {
+            _lastActivityTick = timestamp ?? Stopwatch.GetTimestamp();
+        }
+
+        public bool TryAdvance(int readyCount, Action<int>? reportSignedProgress, long? timestamp = null)
+        {
+            if (readyCount <= LastSignedCount)
+                return false;
+
+            LastSignedCount = readyCount;
+            _lastActivityTick = timestamp ?? Stopwatch.GetTimestamp();
+            reportSignedProgress?.Invoke(readyCount);
+            return true;
+        }
+
+        public TimeSpan GetElapsedSinceLastActivity(long? nowTimestamp = null)
+        {
+            long now = nowTimestamp ?? Stopwatch.GetTimestamp();
+            return Stopwatch.GetElapsedTime(_lastActivityTick, now);
+        }
     }
 
     public static bool IsReFirmaReportPdf(string filePath)

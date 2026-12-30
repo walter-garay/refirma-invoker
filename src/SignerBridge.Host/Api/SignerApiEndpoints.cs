@@ -34,7 +34,8 @@ public static class SignerApiEndpoints
             }
 
             string version = AppVersionInfo.GetVersion(typeof(SignerApiEndpoints).Assembly);
-            return Results.Ok(new HealthResponse("SignerBridge", version, jobs.IsBusy, jobs.ActiveJobId, providerInfos));
+            IReadOnlyList<string> capabilities = ["streaming-sessions", "live-signed-count", "cancel"];
+            return Results.Ok(new HealthResponse("SignerBridge", version, jobs.IsBusy, jobs.ActiveJobId, providerInfos, capabilities));
         });
 
         v1.MapGet("/certificates", async (
@@ -186,6 +187,147 @@ public static class SignerApiEndpoints
             }
         }).DisableAntiforgery();
 
+        v1.MapPost("/sign/sessions", async (HttpRequest req, JobManager jobs, DesktopSessionMonitor sessionMonitor, CancellationToken ct) =>
+        {
+            if (jobs.IsUpdating)
+                return Results.Json(
+                    new { error = "UPDATING", detail = "El agente se está actualizando a una nueva versión. Reintente en unos segundos." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            if (sessionMonitor.IsSessionLocked)
+                return Results.StatusCode(StatusCodes.Status423Locked);
+
+            SignJobPayload? payload = null;
+            if (req.ContentLength is > 0 || req.Headers.TransferEncoding.Count > 0)
+            {
+                try
+                {
+                    using var reader = new StreamReader(req.Body, Encoding.UTF8, leaveOpen: true);
+                    string body = await reader.ReadToEndAsync(ct);
+                    if (!string.IsNullOrWhiteSpace(body))
+                        payload = JsonSerializer.Deserialize<SignJobPayload>(body, JsonOpts);
+                }
+                catch (JsonException ex)
+                {
+                    return Results.BadRequest(new { error = "INVALID_PAYLOAD_JSON", detail = ex.Message });
+                }
+            }
+
+            payload ??= new SignJobPayload();
+            var result = jobs.CreateStreamingSession(payload);
+            if (!result.Success)
+                return Results.Json(new { error = result.ErrorCode, detail = result.Detail }, statusCode: result.StatusCode);
+
+            return Results.Created($"/v1/sign/jobs/{result.Job!.JobId}", result.Job);
+        });
+
+        v1.MapPost("/sign/sessions/{jobId}/files", async (string jobId, HttpRequest req, JobManager jobs, IArchiveService archiveService, CancellationToken ct) =>
+        {
+            Stream? uploadStream = null;
+            string? fileName = null;
+            bool ownsStream = false;
+
+            try
+            {
+                if (req.HasFormContentType)
+                {
+                    var form = await req.ReadFormAsync(ct);
+                    var formFile = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+                    if (formFile is null)
+                        return Results.BadRequest(new { error = "NO_PDF_FILES", detail = "No se adjuntó ningún archivo PDF." });
+
+                    fileName = form["fileName"].FirstOrDefault();
+                    if (string.IsNullOrWhiteSpace(fileName))
+                        fileName = formFile.FileName;
+
+                    uploadStream = formFile.OpenReadStream();
+                    ownsStream = true;
+                }
+                else
+                {
+                    fileName = req.Query["fileName"].FirstOrDefault() ?? req.Headers["X-File-Name"].FirstOrDefault();
+                    uploadStream = req.Body;
+                }
+
+                if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                    return Results.BadRequest(new { error = "INVALID_FILES", detail = "El archivo debe tener extensión .pdf." });
+
+                var addResult = await jobs.AddFileToSessionAsync(
+                    jobId,
+                    (targetDir, token) => archiveService.SavePdfStreamAsync(uploadStream, fileName, targetDir, token),
+                    ct);
+
+                if (!addResult.Success)
+                    return Results.Json(new { error = addResult.ErrorCode, detail = addResult.Detail }, statusCode: addResult.StatusCode);
+
+                return Results.Ok(addResult.Response);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+            {
+                return Results.BadRequest(new { error = "INVALID_FILES", detail = ex.Message });
+            }
+            finally
+            {
+                if (ownsStream && uploadStream is not null)
+                    await uploadStream.DisposeAsync();
+            }
+        }).DisableAntiforgery();
+
+        v1.MapPost("/sign/sessions/{jobId}/start", async (string jobId, HttpRequest req, JobManager jobs, DesktopSessionMonitor sessionMonitor, CancellationToken ct) =>
+        {
+            if (sessionMonitor.IsSessionLocked)
+                return Results.StatusCode(StatusCodes.Status423Locked);
+
+            SignJobPayload? overridePayload = null;
+            if (req.ContentLength is > 0 || req.Headers.TransferEncoding.Count > 0)
+            {
+                try
+                {
+                    using var reader = new StreamReader(req.Body, Encoding.UTF8, leaveOpen: true);
+                    string body = await reader.ReadToEndAsync(ct);
+                    if (!string.IsNullOrWhiteSpace(body))
+                        overridePayload = JsonSerializer.Deserialize<SignJobPayload>(body, JsonOpts);
+                }
+                catch (JsonException ex)
+                {
+                    return Results.BadRequest(new { error = "INVALID_PAYLOAD_JSON", detail = ex.Message });
+                }
+            }
+
+            var startResult = jobs.StartStreamingSession(jobId, overridePayload);
+            if (!startResult.Success)
+                return Results.Json(new { error = startResult.ErrorCode, detail = startResult.Detail }, statusCode: startResult.StatusCode);
+
+            return Results.Accepted($"/v1/sign/jobs/{jobId}", startResult.Job);
+        });
+
+        v1.MapGet("/sign/jobs/{jobId}/files", (string jobId, JobManager jobs) =>
+        {
+            var filesResult = jobs.GetSignedFiles(jobId);
+            if (!filesResult.Success)
+                return Results.Json(new { error = filesResult.ErrorCode, detail = filesResult.Detail }, statusCode: filesResult.StatusCode);
+
+            return Results.Ok(filesResult.Response);
+        });
+
+        v1.MapGet("/sign/jobs/{jobId}/files/{fileName}", async (string jobId, string fileName, JobManager jobs, CancellationToken ct) =>
+        {
+            var pathResult = jobs.TryResolveSignedFilePath(jobId, fileName);
+            if (!pathResult.Success)
+                return Results.Json(new { error = pathResult.ErrorCode, detail = pathResult.Detail }, statusCode: pathResult.StatusCode);
+
+            byte[] pdfBytes = await File.ReadAllBytesAsync(pathResult.FullPath!, ct);
+            return Results.File(pdfBytes, "application/pdf", pathResult.SafeFileName);
+        });
+
+        v1.MapPost("/sign/jobs/{jobId}/cancel", async (string jobId, JobManager jobs, CancellationToken ct) =>
+        {
+            var cancelled = await jobs.CancelJobAsync(jobId, ct);
+            return cancelled is null
+                ? Results.NotFound(new { error = "JOB_NOT_FOUND" })
+                : Results.Ok(cancelled);
+        });
+
         v1.MapGet("/sign/jobs/{jobId}", (string jobId, JobManager jobs) =>
         {
             var job = jobs.GetJob(jobId);
@@ -206,7 +348,7 @@ public static class SignerApiEndpoints
             if (job.Status != SignJobStatus.SUCCEEDED)
                 return Results.Conflict(new { error = "JOB_NOT_COMPLETED", status = job.Status, detail = job.ErrorDetail ?? job.Message });
 
-            var zipPath = jobs.GetResultZipPath(jobId);
+            var zipPath = await jobs.GetOrBuildResultZipAsync(jobId, ct);
             if (zipPath is null)
                 return Results.NotFound(new { error = "RESULT_NOT_AVAILABLE" });
 

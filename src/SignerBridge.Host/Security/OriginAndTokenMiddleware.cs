@@ -41,19 +41,22 @@ public sealed class OriginAndTokenMiddleware
             context.Response.Headers.AccessControlAllowOrigin = origin;
             context.Response.Headers.Vary = "Origin";
             context.Response.Headers.AccessControlAllowMethods = "GET, POST, DELETE, OPTIONS";
-            context.Response.Headers.AccessControlAllowHeaders = $"{TokenHeaderName}, Content-Type";
+            context.Response.Headers.AccessControlAllowHeaders = $"{TokenHeaderName}, Content-Type, Accept, X-File-Name";
+            context.Response.Headers.AccessControlExposeHeaders = "Content-Disposition";
             context.Response.Headers["Access-Control-Allow-Private-Network"] = "true";
         }
 
         if (HttpMethods.IsOptions(context.Request.Method))
         {
+            context.Response.Headers.AccessControlMaxAge = "600";
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             return;
         }
 
-        // Token can be in X-Signer-Token header or ?token= for WebSocket upgrade
+        // Token can be in X-Signer-Token header, or ?token= for WebSocket upgrade / pagehide keepalive cancel
         string? candidateToken = context.Request.Headers[TokenHeaderName].FirstOrDefault();
-        if (string.IsNullOrEmpty(candidateToken) && context.WebSockets.IsWebSocketRequest)
+        if (string.IsNullOrEmpty(candidateToken) &&
+            (context.WebSockets.IsWebSocketRequest || IsKeepaliveCancelRequest(context.Request)))
         {
             candidateToken = context.Request.Query["token"].FirstOrDefault();
         }
@@ -89,4 +92,10 @@ public sealed class OriginAndTokenMiddleware
 
         return false;
     }
+
+    private static bool IsKeepaliveCancelRequest(HttpRequest request)
+        => HttpMethods.IsPost(request.Method) &&
+           request.Path.Value is string p &&
+           p.StartsWith("/v1/sign/jobs/", StringComparison.OrdinalIgnoreCase) &&
+           p.EndsWith("/cancel", StringComparison.OrdinalIgnoreCase);
 }

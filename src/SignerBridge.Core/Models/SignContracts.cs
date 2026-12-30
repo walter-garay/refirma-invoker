@@ -5,6 +5,7 @@ namespace SignerBridge.Core.Models;
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum SignJobStatus
 {
+    PREPARING,
     QUEUED,
     LAUNCHING_APP,
     CONFIGURING_BATCH,
@@ -80,7 +81,8 @@ public sealed record SignJobEvent(
     DateTimeOffset Timestamp,
     SignErrorCode ErrorCode = SignErrorCode.NONE,
     string? ErrorDetail = null,
-    int? FilesCount = null);
+    int? FilesCount = null,
+    int? SignedFilesCount = null);
 
 public sealed record SignJobResponse(
     string JobId,
@@ -94,7 +96,8 @@ public sealed record SignJobResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     string EventsWsPath,
-    string ResultPath);
+    string ResultPath,
+    int? SignedFilesCount = null);
 
 public sealed record ProviderInfo(string ProviderId, string DisplayName, bool Available, string? Detail = null);
 
@@ -103,7 +106,21 @@ public sealed record HealthResponse(
     string Version,
     bool Busy,
     string? ActiveJobId,
-    IReadOnlyList<ProviderInfo> Providers);
+    IReadOnlyList<ProviderInfo> Providers,
+    IReadOnlyList<string>? Capabilities = null);
+
+public sealed record SessionFileUploadResponse(
+    string JobId,
+    string FileName,
+    int InputFilesCount,
+    SignJobStatus Status);
+
+public sealed record JobSignedFileItem(string FileName, long SizeBytes);
+
+public sealed record JobSignedFilesResponse(
+    string JobId,
+    int FilesCount,
+    IReadOnlyList<JobSignedFileItem> Files);
 
 public sealed record SignedFileEntry(string FileName, long SizeBytes, string Sha256);
 

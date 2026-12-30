@@ -17,6 +17,7 @@ public sealed class SignerBridgeOptions
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SignerBridge");
     public int JobTtlMinutes { get; set; } = 15;
+    public int PreparingInactivityTimeoutSec { get; set; } = 180;
     public long MaxUploadBytes { get; set; } = 512L * 1024 * 1024;
     public bool CleanupAfterResultDownload { get; set; } = true;
 
