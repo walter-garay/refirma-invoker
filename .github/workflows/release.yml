@@ -80,6 +80,38 @@ jobs:
           Copy-Item "src/SignerBridge.Host/appsettings.json" "$zipStage/appsettings.json" -Force
           Compress-Archive -Path "$zipStage/*" -DestinationPath "artifacts/release/ReFirmaInvoker-win-x64.zip" -Force
 
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) {
+            throw "No se encontró Inno Setup Compiler (ISCC.exe)."
+          }
+
+          $ver = "${{ steps.meta.outputs.version }}"
+          $stageDir = (Resolve-Path "artifacts/zip-stage").Path
+          $outDir = (Resolve-Path "artifacts/release").Path
+          & $iscc "/DMyAppVersion=$ver" "/DPublishDir=$stageDir" "/DOutputDir=$outDir" "installer/SignerBridge.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "artifacts/release/ReFirmaInvoker-Setup-win-x64.exe")) {
+            throw "No se generó artifacts/release/ReFirmaInvoker-Setup-win-x64.exe"
+          }
+
       - name: Generate SHA256SUMS.txt and latest.json
         shell: pwsh
         run: |
@@ -89,19 +121,24 @@ jobs:
 
           $exeHash = (Get-FileHash "artifacts/release/ReFirmaInvoker-win-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash "artifacts/release/ReFirmaInvoker-win-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash "artifacts/release/ReFirmaInvoker-Setup-win-x64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
 
           @(
             "$exeHash  ReFirmaInvoker-win-x64.exe"
             "$zipHash  ReFirmaInvoker-win-x64.zip"
+            "$setupHash  ReFirmaInvoker-Setup-win-x64.exe"
           ) | Set-Content -Path "artifacts/release/SHA256SUMS.txt" -Encoding ascii
 
           $manifest = [ordered]@{
-            version     = $ver
-            tag         = $tag
-            publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            assetName   = "ReFirmaInvoker-win-x64.exe"
-            downloadUrl = "https://github.com/$repo/releases/download/$tag/ReFirmaInvoker-win-x64.exe"
-            sha256      = $exeHash
+            version         = $ver
+            tag             = $tag
+            publishedAt     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            assetName       = "ReFirmaInvoker-win-x64.exe"
+            downloadUrl     = "https://github.com/$repo/releases/download/$tag/ReFirmaInvoker-win-x64.exe"
+            sha256          = $exeHash
+            installerName   = "ReFirmaInvoker-Setup-win-x64.exe"
+            installerUrl    = "https://github.com/$repo/releases/download/$tag/ReFirmaInvoker-Setup-win-x64.exe"
+            installerSha256 = $setupHash
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "artifacts/release/latest.json" -Encoding utf8
 
@@ -120,5 +157,6 @@ jobs:
           files: |
             artifacts/release/ReFirmaInvoker-win-x64.exe
             artifacts/release/ReFirmaInvoker-win-x64.zip
+            artifacts/release/ReFirmaInvoker-Setup-win-x64.exe
             artifacts/release/SHA256SUMS.txt
             artifacts/release/latest.json

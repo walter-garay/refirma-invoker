@@ -42,11 +42,11 @@ Diseñado con arquitectura modular extensible (`ISignerProvider`) para incorpora
 
 ---
 
-## Uso Rápido (Ejecutable Portable / Instalador)
+## Uso Rápido (Instalador Windows / Ejecutable Portable)
 
-1. Descarga el ejecutable `ReFirmaInvoker-win-x64.exe` desde la sección **Releases** de este repositorio.
+1. Descarga el instalador recomendado `ReFirmaInvoker-Setup-win-x64.exe` desde la sección **Releases** de este repositorio (también está disponible el ejecutable portable `ReFirmaInvoker-win-x64.exe`).
 2. Asegúrate de tener **ReFirma PDF 1.6** instalado en el equipo Windows.
-3. Ejecuta `ReFirmaInvoker-win-x64.exe`: aparecerá el ícono en la bandeja del sistema.
+3. Ejecuta `ReFirmaInvoker-Setup-win-x64.exe` (no requiere permisos de administrador): se instalará en `%LOCALAPPDATA%\Programs\ReFirmaInvoker`, creará el acceso en el **Menú Inicio** y **Aplicaciones instaladas**, dejará activado **Iniciar con Windows** por defecto y arrancará en la bandeja del sistema.
 4. Haz clic derecho sobre el ícono -> **Copiar Token de Pairing**.
 5. Configura los orígenes permitidos en `appsettings.json` (`AllowedOrigins`) si tu sistema web corre en un dominio distinto a `localhost`.
 
@@ -70,7 +70,7 @@ dotnet test SignerBridge.sln -c Release
 
 ## Despliegue de Nuevas Versiones (GitHub Actions + Auto-Actualización)
 
-El workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila, ejecuta las pruebas, genera `ReFirmaInvoker-win-x64.exe`, `ReFirmaInvoker-win-x64.zip`, `SHA256SUMS.txt` y `latest.json`, y publica el **GitHub Release** automáticamente.
+El workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compila, ejecuta las pruebas, genera `ReFirmaInvoker-win-x64.exe`, `ReFirmaInvoker-win-x64.zip`, `ReFirmaInvoker-Setup-win-x64.exe`, `SHA256SUMS.txt` y `latest.json`, y publica el **GitHub Release** automáticamente.
 
 Para desplegar una nueva versión a todos los agentes instalados:
 
