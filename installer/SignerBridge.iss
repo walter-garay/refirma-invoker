@@ -1,4 +1,4 @@
-; Inno Setup Script for ReFirma Invoker (SignerBridge) — Windows 10+ x64, per-user, no admin required
+﻿; Inno Setup Script for ReFirma Invoker (SignerBridge) - Windows 10+ x64, per-user, no admin required
 #ifndef MyAppName
   #define MyAppName "ReFirma Invoker"
 #endif
@@ -66,5 +66,5 @@ Root: HKCU; Subkey: "Software\Classes\signer-bridge\shell\open\command"; ValueTy
 
 [Run]
 ; Enable Java Access Bridge for ReFirma PDF embedded JRE if present
-Filename: "{userprofile}\AppRENIEC\common\jre\jre-8\bin\jabswitch.exe"; Parameters: "-enable"; Flags: runhidden skipifdoesntexist
+Filename: "{%USERPROFILE}\AppRENIEC\common\jre\jre-8\bin\jabswitch.exe"; Parameters: "-enable"; Flags: runhidden skipifdoesntexist
 Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName} en segundo plano ahora"; Flags: nowait postinstall skipifsilent
